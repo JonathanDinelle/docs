@@ -13,7 +13,7 @@ You attach assertions to a [scenario](/concepts/scenarios), to a single scenario
 
 | Assertion | Fails when |
 | - | - |
-| `NoErrors` | Any step completed with an error status. |
+| `NoErrors` | Any step that ran completed with an error status. Errors replay served (injected faults, recorded failures) don't count. |
 | `MaxSteps` | The total number of steps exceeds the limit. |
 | `MaxCost` | The total `cost_usd` across all steps exceeds the limit. |
 | `MaxDuration` | The total step duration exceeds the limit in milliseconds. |
