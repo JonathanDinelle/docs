@@ -62,8 +62,8 @@ Faults need a mocked replay (`MockLlmResponses`) or a live replay (`LiveModelSte
 
 `Malformed` and `Returns` return their value instead of throwing.
 
-- `truncated` is the step's recorded output as JSON text, cut in half.
-- `empty` is `""` for a step whose output is text, and `null` otherwise. In C#, a step that returns a string is text; Node and Python, and C# steps that return `object`, go by the recorded output.
+- `truncated` is the step's recorded output as JSON text, cut in half. The cut never falls inside a character.
+- `empty` is the empty value of the recorded output's JSON type: `""`, `{}`, `[]`, `0` or `false`, or `null` for a recorded null. Without a recording, Node and Python return `null`. C# goes by the step's return type: `""` for a string, an empty collection, an object with no fields set, and `null` or the default value otherwise.
 - `Returns` serves any value: one of the wrong type, or the value your step returns when its own call fails. In C#, the value must convert to the step's return type, as a recorded output does, and `truncated` needs a step that returns a string or an object.
 
 ### Which calls fail
@@ -77,6 +77,8 @@ Faults need a mocked replay (`MockLlmResponses`) or a live replay (`LiveModelSte
 Without `Times`, the fault fails every call of the step. Use `Times` to test recovery: the retry gets the recorded output. Fail every call to test a fallback or a guard.
 
 A faulted call doesn't use up a recording. A retry with the same input is served the recorded output, as the original call would have been.
+
+Each modifier returns a new fault and leaves the original unchanged, so you can derive several faults from one base.
 
 ### Throw your client's exception
 
@@ -95,7 +97,7 @@ var result = await testSdk.ReplayAsync(trace, ctx => agent.ExecuteAsync(ctx), ne
 {
     MockLlmResponses = true,
     Faults = { ReplayFault.Throw("write_reply", RateLimited).Times(2) },
-    Assertions = [TraceAssert.MaxAttempts("write_reply", 2)],
+    Assertions = [TraceAssert.MaxAttempts("write_reply", 3)],
 });
 Assert.True(result.Passed, result.Summary);
 ```
@@ -111,7 +113,7 @@ def rate_limited():
 result = await test_sdk.replay_async(trace, agent.execute_async, ReplayOptions(
     mock_llm_responses=True,
     faults=[ReplayFault.throw("write_reply", rate_limited).times(2)],
-    assertions=[TraceAssert.max_attempts("write_reply", 2)],
+    assertions=[TraceAssert.max_attempts("write_reply", 3)],
 ))
 assert result.passed, result.summary
 ```
@@ -125,7 +127,7 @@ const rateLimited = () =>
 const result = await testSdk.replayAsync(trace, (ctx) => agent.execute(ctx), {
   mock_llm_responses: true,
   faults: [ReplayFault.throw("write_reply", rateLimited).times(2)],
-  assertions: [TraceAssert.maxAttempts("write_reply", 2)],
+  assertions: [TraceAssert.maxAttempts("write_reply", 3)],
 });
 assert.ok(result.passed, result.summary);
 ```
@@ -137,8 +139,8 @@ Veval's own HTTP faults suit code that checks a status: `HttpRequestException.St
 
 - **A fault that never fires fails the test**, with `Fault not triggered`. A fault test whose fault didn't fire tested nothing.
 - **`result.Faults`** (`faults`) lists each fault and how many times it fired. The one-line `Summary` counts injected faults.
-- **The faulted call is a step** in the replayed trace, with status `error` and metadata `_source: "fault"`. `NoErrors` ignores injected faults, since they are the test's doing. Errors your agent raises still fail it.
-- **`MaxAttempts(step, n)`** fails when the step was called more than n times after its first failure. It fails when the step never failed, because there were no attempts to count.
+- **The faulted call is a step** in the replayed trace, with status `error` and metadata `_source: "fault"`. `NoErrors` ignores errors that replay served (injected faults, and [recorded failures](#failures-in-the-recording) replayed), since they are the test's input. Errors from code and steps that actually ran still fail it.
+- **`MaxAttempts(step, n)`** fails when the step was attempted more than n times in total: its first failed call, plus every later call with the same input (compared as replay matches recordings, so `IgnoreInputFields` applies). `MaxAttempts("search", 2)` allows the failed call and one retry. Calls with other inputs are separate calls, not retries. It fails when the step never failed, because there were no attempts to count.
 
 <Warning>
   A fault that fails every call needs an assertion on what the agent did about it, such as its output. `NoErrors` ignores the injected error, and the fallback may rightly skip the rest of the recording, so an agent that just swallows the error would otherwise pass.
@@ -149,12 +151,57 @@ Veval's own HTTP faults suit code that checks a status: `HttpRequestException.St
 Once a fault has fired, your agent may take a path the recording doesn't cover. Replay never serves that path a recording from somewhere else.
 
 - **Mocked replay.** A call whose name and input still match an unused recording is served as usual. Any other call stops the replay as **inconclusive**: a fallback tool the recording never called, or a model call whose prompt now contains the error. The replay neither passes nor fails. The stop's reason is `AfterFault` (`after_fault`), and the message says where it left the recording.
+
+<Note>
+  A fault whose error reaches a model step always stops a mocked replay: the recorded reply answered a prompt without the error, so serving it would be a false pass. If your agent reports a tool error to the model, which is the most common case, run that test as a [live replay](/guides/replay) (`LiveModelSteps`, `live_model_steps`) so the model really sees the error, or replay a trace recorded on that path.
+</Note>
 - **Live replay.** Model steps run live, so the model really sees the error and its reaction is tested. Any other call that matches no unused recording stops the replay with the reason `AfterFault`, whatever its type: a live replay without a fault would serve some diverged steps, but after a fault their recordings come from a run where nothing failed.
 - **Unused recordings.** A mocked replay normally fails when it never calls part of the recording. After a fault that fails every call, the recordings from the faulted step on may rightly go unused: the agent took its fallback path. Those are excused and still listed in `Fidelity.Unused`. Recordings before the faulted step still fail the test if the agent skips them, and so do recordings of the faulted step that the fault doesn't target: another input with `WhenInput`, or an earlier call with `OnCall`. After a fault limited with `Times`, nothing is excused: your agent is expected to recover and rejoin the recording.
 
 ### Failures in the recording
 
-A step that failed in the recorded run fails again in the replay: replay throws a `RecordedStepException` (`RecordedStepError` in Python and Node) carrying the recorded error message. So a production trace where a call failed and the retry succeeded replays the same way, with no fault declared. The exception isn't the original class, so a retry that only catches a specific type won't catch it. Declare a fault with `Throw` when you need that type.
+A step that failed in the recorded run fails again in the replay: replay throws a `RecordedStepException` (`RecordedStepError` in Python and Node). So a production trace where a call failed and the retry succeeded replays the same way, with no fault declared.
+
+The exception isn't the original class, so a retry that only catches a specific type won't catch it. It carries what the recording kept about the failure, so your retry policy can classify it:
+
+| | C# | Python | Node |
+|---|---|---|---|
+| Recorded message | `RecordedError` | `recorded_error` | `recorded_error` |
+| Class name of the original exception, e.g. `AnthropicRateLimitException` | `RecordedErrorType` | `recorded_error_type` | `recorded_error_type` |
+| HTTP status, e.g. 429 or 503 | `RecordedStatusCode` | `recorded_status` | `recorded_status` |
+
+The SDKs record the class name and HTTP status (from `StatusCode`, `status_code` or `status`) whenever a step fails, in step metadata `_error_type` and `_http_status`. For traces recorded with an older SDK, both are null. Declare a fault with `Throw` when you need the real type.
+
+<CodeGroup>
+```csharp C#
+static bool IsTransient(Exception ex) => ex switch
+{
+    AnthropicRateLimitException or Anthropic5xxException => true,
+    RecordedStepException recorded => recorded.RecordedStatusCode is 429 or >= 500,
+    _ => false,
+};
+```
+
+```python Python
+def is_transient(ex: Exception) -> bool:
+    if isinstance(ex, (anthropic.RateLimitError, anthropic.InternalServerError)):
+        return True
+    if isinstance(ex, RecordedStepError):
+        return ex.recorded_status is not None and (ex.recorded_status == 429 or ex.recorded_status >= 500)
+    return False
+```
+
+```javascript Node
+function isTransient(err) {
+  if (err instanceof Anthropic.RateLimitError || err instanceof Anthropic.InternalServerError) return true;
+  if (err instanceof RecordedStepError)
+    return err.recorded_status !== null && (err.recorded_status === 429 || err.recorded_status >= 500);
+  return false;
+}
+```
+</CodeGroup>
+
+`NoErrors` ignores a replayed recorded failure, as it ignores injected faults: the failure is the recording's, not the code under test's.
 
 ## In scenarios
 
@@ -275,7 +322,7 @@ var result = await testSdk.ReplayAsync(trace, ctx => agent.ExecuteAsync(ctx), ne
 {
     MockLlmResponses = true,
     Faults = { ReplayFault.RateLimit("write_reply", TimeSpan.FromSeconds(2)).Times(2) },
-    Assertions = [TraceAssert.MaxAttempts("write_reply", 2)],
+    Assertions = [TraceAssert.MaxAttempts("write_reply", 3)],
 });
 Assert.True(result.Passed, result.Summary);
 ```
@@ -285,7 +332,7 @@ Assert.True(result.Passed, result.Summary);
 result = await test_sdk.replay_async(trace, agent.execute_async, ReplayOptions(
     mock_llm_responses=True,
     faults=[ReplayFault.rate_limit("write_reply", 2).times(2)],
-    assertions=[TraceAssert.max_attempts("write_reply", 2)],
+    assertions=[TraceAssert.max_attempts("write_reply", 3)],
 ))
 assert result.passed, result.summary
 ```
@@ -295,7 +342,7 @@ assert result.passed, result.summary
 const result = await testSdk.replayAsync(trace, (ctx) => agent.execute(ctx), {
   mock_llm_responses: true,
   faults: [ReplayFault.rateLimit("write_reply", 2).times(2)],
-  assertions: [TraceAssert.maxAttempts("write_reply", 2)],
+  assertions: [TraceAssert.maxAttempts("write_reply", 3)],
 });
 assert.ok(result.passed, result.summary);
 ```
@@ -311,7 +358,7 @@ var result = await testSdk.ReplayAsync(trace, ctx => agent.ExecuteAsync(ctx), ne
 {
     MockLlmResponses = true,
     Faults = { ReplayFault.Malformed("search_flights", MalformedOutput.Truncated).Times(1) },
-    Assertions = [TraceAssert.MaxAttempts("search_flights", 1)],
+    Assertions = [TraceAssert.MaxAttempts("search_flights", 2)],
 });
 Assert.True(result.Passed, result.Summary);
 ```
@@ -320,7 +367,7 @@ Assert.True(result.Passed, result.Summary);
 result = await test_sdk.replay_async(trace, agent.execute_async, ReplayOptions(
     mock_llm_responses=True,
     faults=[ReplayFault.malformed("search_flights", "truncated").times(1)],
-    assertions=[TraceAssert.max_attempts("search_flights", 1)],
+    assertions=[TraceAssert.max_attempts("search_flights", 2)],
 ))
 assert result.passed, result.summary
 ```
@@ -329,7 +376,7 @@ assert result.passed, result.summary
 const result = await testSdk.replayAsync(trace, (ctx) => agent.execute(ctx), {
   mock_llm_responses: true,
   faults: [ReplayFault.malformed("search_flights", "truncated").times(1)],
-  assertions: [TraceAssert.maxAttempts("search_flights", 1)],
+  assertions: [TraceAssert.maxAttempts("search_flights", 2)],
 });
 assert.ok(result.passed, result.summary);
 ```
